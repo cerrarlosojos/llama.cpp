@@ -2173,6 +2173,152 @@ static bool is_cann_graph_update_required(ggml_backend_cann_context * cann_ctx, 
 }
 #endif  // USE_ACL_GRAPH
 
+
+/**
+ * @brief Optimize CANN graph for multi-stream parallel execution.
+ *
+ * Reorders cgraph nodes to enable parallel execution across multiple CANN streams.
+ * Based on Vulkan's greedy batch selection algorithm but adapted for explicit stream management.
+ *
+ * @param backend Pointer to the CANN backend structure.
+ * @param cgraph Pointer to the computational graph to optimize.
+ */
+static void ggml_backend_cann_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    if (cgraph->n_nodes <= 100) return;
+    ggml_backend_cann_context* cann_ctx = (ggml_backend_cann_context*)backend->context;
+
+    if (cann_ctx->disable_graph_optimize) {
+        return;
+    }
+
+    auto const & is_empty = [](const ggml_tensor * node) -> bool {
+        return node->op == GGML_OP_NONE || 
+               node->op == GGML_OP_RESHAPE || 
+               node->op == GGML_OP_TRANSPOSE || 
+               node->op == GGML_OP_VIEW || 
+               node->op == GGML_OP_PERMUTE;
+    };
+    
+    // Check if dst depends on src (either explicit or implicit via view_src)
+    auto const & is_src_of = [](const ggml_tensor * dst, const ggml_tensor * src) -> bool {
+        for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+            if (dst->src[s] == src) {
+                return true;
+            }
+        }
+        const ggml_tensor * dst2 = dst->view_src ? dst->view_src : dst;
+        const ggml_tensor * src2 = src->view_src ? src->view_src : src;
+        if (dst2 == src2) {
+            return true;
+        }
+        return false;
+    };
+    
+    // This function tries to reorder the graph to allow nodes to run in parallel.
+    // This helps with small batches, but for large batches its a slowdown, probably
+    // due to cache contention. So only reorder if the majority of nodes have few rows.
+    int num_small_nodes = 0;
+    int num_counted_nodes = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (!is_empty(cgraph->nodes[i]) && cgraph->nodes[i]->op != GGML_OP_SET_ROWS) {
+            if (ggml_nrows(cgraph->nodes[i]) <= 8) {
+                num_small_nodes++;
+            }
+            num_counted_nodes++;
+        }
+    }
+    
+    // Skip optimization if less than half of nodes are small
+    if (num_small_nodes < num_counted_nodes / 2) {
+        return;
+    }
+    
+    // Greedy batch selection algorithm
+    std::vector<ggml_tensor *> new_order;
+    std::vector<bool> used(cgraph->n_nodes, false);
+    int first_unused = 0;
+    
+    while (first_unused < cgraph->n_nodes) {
+        std::vector<int> current_batch;
+        
+        // Start with the first unused node
+        current_batch.push_back(first_unused);
+        
+        // Look ahead to find parallelizable nodes (window size: 20)
+        // First pass: collect non-empty nodes
+        const int NUM_TO_CHECK = 20;
+        for (int j = first_unused + 1; j < std::min(first_unused + NUM_TO_CHECK, cgraph->n_nodes); ++j) {
+            if (used[j]) {
+                continue;
+            }
+            if (is_empty(cgraph->nodes[j])) {
+                continue;
+            }
+            
+            // Check if node j depends on any unprocessed nodes [first_unused, j)
+            bool ok = true;
+            for (int c = first_unused; c < j; ++c) {
+                if (!used[c] && 
+                    is_src_of(cgraph->nodes[j], cgraph->nodes[c]) && 
+                    // Allow fusion pattern: RMS_NORM + MUL
+                    !(j == c + 1 && c == current_batch.back() && 
+                      cgraph->nodes[c]->op == GGML_OP_RMS_NORM && 
+                      cgraph->nodes[j]->op == GGML_OP_MUL)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                current_batch.push_back(j);
+            }
+        }
+        
+        // Second pass: collect view nodes (preserve fusion optimization)
+        // Skip if it would break fusion (don't split ADD->RMS_NORM or ADD->ADD)
+        if (cgraph->nodes[current_batch.back()]->op != GGML_OP_ADD) {
+            for (int j = first_unused + 1; j < std::min(first_unused + NUM_TO_CHECK, cgraph->n_nodes); ++j) {
+                if (used[j]) {
+                    continue;
+                }
+                if (!is_empty(cgraph->nodes[j])) {
+                    continue;
+                }
+                
+                bool ok = true;
+                for (int c = first_unused; c < j; ++c) {
+                    bool c_in_current_batch = std::find(current_batch.begin(), current_batch.end(), c) != current_batch.end();
+                    // Skip views whose sources haven't been processed
+                    if (!used[c] && 
+                        is_src_of(cgraph->nodes[j], cgraph->nodes[c]) && 
+                        !c_in_current_batch) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    current_batch.push_back(j);
+                }
+            }
+        }
+        
+        // Add current batch to new order
+        for (auto c : current_batch) {
+            new_order.push_back(cgraph->nodes[c]);
+            used[c] = true;
+        }
+        
+        // Find next unused node
+        while (first_unused < cgraph->n_nodes && used[first_unused]) {
+            first_unused++;
+        }
+    }
+
+    // Replace graph nodes with new order
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        cgraph->nodes[i] = new_order[i];
+    }
+}
+
 /**
  * @brief Evaluate the computation graph and optionally capture or execute it using CANN graph API.
  *
@@ -2638,6 +2784,7 @@ static const ggml_backend_i ggml_backend_cann_interface = {
     /* .graph_compute           = */ ggml_backend_cann_graph_compute,
     /* .event_record            = */ ggml_backend_cann_event_record,
     /* .event_wait              = */ ggml_backend_cann_event_wait,
+    /* .graph_optimize          = */ ggml_backend_cann_graph_optimize,
 };
 
 /**

@@ -375,6 +375,7 @@ struct ggml_backend_cann_context {
     cann_task_queue task_queue;
     bool async_mode;
     bool support_set_rows;
+    bool disable_graph_optimize;
     // Rope Cache
     void* rope_init_ptr = nullptr;
     void* rope_sin_ptr = nullptr;
@@ -408,6 +409,9 @@ struct ggml_backend_cann_context {
             GGML_LOG_INFO("%s: CANN Graph currently only supports execution when LLAMA_SET_ROWS is ON. "
                     "Falling back to eager mode.\n", __func__);
         }
+        
+        disable_graph_optimize = parse_bool(get_env("DISABLE_GRAPH_OPTIMIZE").value_or(""));
+        GGML_LOG_INFO("%s: DISABLE_GRAPH_OPTIMIZE is %s\n", __func__, disable_graph_optimize ? "ON" : "OFF");
     }
 
     /**
